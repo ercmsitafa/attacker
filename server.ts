@@ -1,0 +1,960 @@
+import express from 'express';
+import crypto from 'node:crypto';
+import { execFile, execFileSync } from 'node:child_process';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import tls from 'node:tls';
+import { promisify } from 'node:util';
+import {
+  analyzeRustSecuritySource,
+  validateCppSandboxSource,
+} from './src/utils/systemsSandbox.ts';
+import {
+  computeHostPostureScore,
+  isRestrictedIpAddress,
+  validateInspectHostInput,
+} from './src/utils/deviceDiagnostics.ts';
+
+const execFileAsync = promisify(execFile);
+
+const PORT = Number(process.env.PORT) || 3000;
+const ROOT_DIR = path.resolve(process.cwd());
+const NATIVE_CPP_SRC = path.resolve(ROOT_DIR, 'native', 'cyber_range.cpp');
+const NATIVE_BIN_PATH = path.resolve(ROOT_DIR, 'native', 'cyber_range');
+
+interface RangeSessionState {
+  hostStates: Record<string, { cwd: string; capturedFlags: string[] }>;
+  lastActiveMs: number;
+}
+
+const rangeSessions = new Map<string, RangeSessionState>();
+const compileRateLimit = new Map<string, number[]>();
+
+interface PairedDeviceRecord {
+  deviceId: string;
+  deviceName: string;
+  deviceKind: 'phone' | 'computer' | 'agent' | 'hardware';
+  platform: string;
+  localIps: string[];
+  hardwareSummary: Record<string, unknown>;
+  lastSeenMs: number;
+}
+
+interface BridgeCommandRecord {
+  id: string;
+  targetDeviceId: string;
+  action: 'ping-latency' | 'sensor-snapshot' | 'identify-flash' | 'crypto-benchmark' | 'port-summary';
+  issuedAtMs: number;
+  status: 'pending' | 'completed';
+  result?: string;
+}
+
+interface DeviceBridgeSession {
+  pairId: string;
+  tokenHash: string;
+  createdAtMs: number;
+  lastActiveMs: number;
+  devices: Record<string, PairedDeviceRecord>;
+  commands: BridgeCommandRecord[];
+}
+
+const deviceBridgeSessions = new Map<string, DeviceBridgeSession>();
+
+function hashBridgeToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function verifyBridgeToken(session: DeviceBridgeSession, candidate: unknown): boolean {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const candidateHash = Buffer.from(hashBridgeToken(candidate), 'utf8');
+  const storedHash = Buffer.from(session.tokenHash, 'utf8');
+  return candidateHash.length === storedHash.length && crypto.timingSafeEqual(candidateHash, storedHash);
+}
+
+function ensureNativeRangeBinary(): void {
+  if (!fs.existsSync(NATIVE_CPP_SRC)) {
+    throw new Error('Missing native/cyber_range.cpp engine source.');
+  }
+  const srcStat = fs.statSync(NATIVE_CPP_SRC);
+  const binExists = fs.existsSync(NATIVE_BIN_PATH);
+  const binStat = binExists ? fs.statSync(NATIVE_BIN_PATH) : null;
+
+  if (!binStat || binStat.mtimeMs < srcStat.mtimeMs) {
+    execFileSync(
+      'g++',
+      ['-std=c++20', '-O2', '-Wall', '-Wextra', NATIVE_CPP_SRC, '-o', NATIVE_BIN_PATH],
+      { timeout: 15000 }
+    );
+  }
+}
+
+async function runNativeRange(inputJson: Record<string, unknown>): Promise<Record<string, unknown>> {
+  ensureNativeRangeBinary();
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      NATIVE_BIN_PATH,
+      [],
+      { timeout: 3000, maxBuffer: 256 * 1024, env: {} },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(stderr || error.message));
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout) as Record<string, unknown>);
+        } catch (parseErr) {
+          reject(parseErr);
+        }
+      }
+    );
+    if (child.stdin) {
+      child.stdin.write(JSON.stringify(inputJson));
+      child.stdin.end();
+    }
+  });
+}
+
+function sanitizeSessionId(raw: unknown): string {
+  if (typeof raw !== 'string') return 'default-operator';
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return cleaned || 'default-operator';
+}
+
+function getOrCreateSession(sessionId: string): RangeSessionState {
+  const existing = rangeSessions.get(sessionId);
+  if (existing) {
+    existing.lastActiveMs = Date.now();
+    return existing;
+  }
+  const fresh: RangeSessionState = {
+    hostStates: {},
+    lastActiveMs: Date.now(),
+  };
+  rangeSessions.set(sessionId, fresh);
+  // Prune old sessions if map grows large
+  if (rangeSessions.size > 500) {
+    const cutoff = Date.now() - 1000 * 60 * 60 * 4;
+    for (const [k, v] of rangeSessions.entries()) {
+      if (v.lastActiveMs < cutoff) rangeSessions.delete(k);
+    }
+  }
+  return fresh;
+}
+
+function checkRateLimit(ipKey: string, maxPerMinute: number): boolean {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  const recent = (compileRateLimit.get(ipKey) || []).filter((ts) => ts > windowStart);
+  if (recent.length >= maxPerMinute) {
+    compileRateLimit.set(ipKey, recent);
+    return false;
+  }
+  recent.push(now);
+  compileRateLimit.set(ipKey, recent);
+  return true;
+}
+
+async function startServer() {
+  ensureNativeRangeBinary();
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      cppEngineReady: fs.existsSync(NATIVE_BIN_PATH),
+      compiler: 'g++ (C++20)',
+    });
+  });
+
+  app.get('/api/range/hosts', async (req, res) => {
+    try {
+      const sessionId = sanitizeSessionId(req.query.sessionId);
+      const session = getOrCreateSession(sessionId);
+      const result = await runNativeRange({ mode: 'list-hosts' });
+      const hosts = Array.isArray(result.hosts) ? result.hosts : [];
+      const enriched = hosts.map((h) => {
+        const hostObj = h as Record<string, unknown>;
+        const id = String(hostObj.id || '');
+        const st = session.hostStates[id];
+        return {
+          ...hostObj,
+          cwd: st?.cwd || String(hostObj.defaultCwd || '/'),
+          capturedFlags: st?.capturedFlags || [],
+        };
+      });
+      res.json({ hosts: enriched });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to query C++ range engine',
+      });
+    }
+  });
+
+  app.post('/api/range/exec', async (req, res) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const sessionId = sanitizeSessionId(body.sessionId);
+      const hostId = typeof body.hostId === 'string' ? body.hostId.slice(0, 48) : 'corp-web-01';
+      const command = typeof body.command === 'string' ? body.command.slice(0, 512) : '';
+
+      if (!command.trim()) {
+        res.status(400).json({ error: 'Command cannot be empty.' });
+        return;
+      }
+
+      const session = getOrCreateSession(sessionId);
+      const prevHostState = session.hostStates[hostId] || { cwd: '', capturedFlags: [] };
+
+      const result = await runNativeRange({
+        hostId,
+        cwd: prevHostState.cwd,
+        command,
+        capturedFlags: prevHostState.capturedFlags,
+      });
+
+      const nextCwd = typeof result.cwd === 'string' ? result.cwd : prevHostState.cwd;
+      const nextFlags = Array.isArray(result.capturedFlags)
+        ? result.capturedFlags.map((f) => String(f))
+        : prevHostState.capturedFlags;
+
+      session.hostStates[String(result.hostId || hostId)] = {
+        cwd: nextCwd,
+        capturedFlags: nextFlags,
+      };
+
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Remote range command execution failed',
+      });
+    }
+  });
+
+  app.post('/api/range/reset', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const sessionId = sanitizeSessionId(body.sessionId);
+    const hostId = typeof body.hostId === 'string' ? body.hostId.slice(0, 48) : '';
+    const session = getOrCreateSession(sessionId);
+    if (hostId) {
+      delete session.hostStates[hostId];
+    } else {
+      session.hostStates = {};
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/sandbox/compile-cpp', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(clientIp, 25)) {
+      res.status(429).json({
+        compiled: false,
+        stderr: 'Sandbox rate limit exceeded. Wait a few seconds before compiling again.',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const code = typeof body.code === 'string' ? body.code : '';
+    const stdin = typeof body.stdin === 'string' ? body.stdin.slice(0, 2048) : '';
+
+    const guard = validateCppSandboxSource(code);
+    if (!guard.allowed) {
+      res.status(400).json({
+        compiled: false,
+        stdout: '',
+        stderr: `Sandbox Security Gate Rejected Code: ${guard.reason}`,
+        exitCode: 1,
+      });
+      return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'redline-cpp-'));
+    try {
+      const srcPath = path.resolve(tmpDir, 'main.cpp');
+      const binPath = path.resolve(tmpDir, 'main.out');
+      if (!srcPath.startsWith(tmpDir + path.sep) || !binPath.startsWith(tmpDir + path.sep)) {
+        throw new Error('Path confinement validation failed.');
+      }
+
+      fs.writeFileSync(srcPath, code, 'utf8');
+
+      try {
+        await execFileAsync(
+          'g++',
+          ['-std=c++20', '-O2', '-Wall', '-Wextra', '-pipe', srcPath, '-o', binPath],
+          { timeout: 6000, maxBuffer: 64 * 1024 }
+        );
+      } catch (compileErr) {
+        const msg =
+          compileErr && typeof compileErr === 'object' && 'stderr' in compileErr
+            ? String((compileErr as { stderr?: string }).stderr || '')
+            : String(compileErr);
+        res.json({
+          compiled: false,
+          stdout: '',
+          stderr: msg || 'g++ compilation error',
+          exitCode: 1,
+        });
+        return;
+      }
+
+      const startTime = Date.now();
+      try {
+        const execOut = await new Promise<{ stdout: string; stderr: string; exitCode: number }>(
+          (resolve) => {
+            const child = execFile(
+              binPath,
+              [],
+              { timeout: 1500, maxBuffer: 32 * 1024, env: {} },
+              (runErr, stdout, stderr) => {
+                if (runErr) {
+                  const codeVal =
+                    typeof (runErr as { code?: unknown }).code === 'number'
+                      ? Number((runErr as { code?: number }).code)
+                      : 1;
+                  resolve({
+                    stdout: stdout || '',
+                    stderr: stderr || runErr.message,
+                    exitCode: codeVal,
+                  });
+                  return;
+                }
+                resolve({ stdout: stdout || '', stderr: stderr || '', exitCode: 0 });
+              }
+            );
+            if (child.stdin) {
+              child.stdin.write(stdin);
+              child.stdin.end();
+            }
+          }
+        );
+
+        res.json({
+          compiled: true,
+          durationMs: Date.now() - startTime,
+          ...execOut,
+        });
+      } catch (runErr) {
+        res.json({
+          compiled: true,
+          stdout: '',
+          stderr: runErr instanceof Error ? runErr.message : 'Execution timed out',
+          exitCode: 124,
+        });
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  app.post('/api/sandbox/analyze-rust', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const code = typeof body.code === 'string' ? body.code.slice(0, 12000) : '';
+    const audit = analyzeRustSecuritySource(code);
+    res.json(audit);
+  });
+
+  // Real Node Crypto JWT Forgery & Pinning Verifier Lab
+  app.post('/api/labs/jwt-forge', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const alg = typeof body.alg === 'string' ? body.alg.slice(0, 16) : 'none';
+    const role = typeof body.role === 'string' ? body.role.slice(0, 32) : 'admin';
+    const strictPinning = Boolean(body.strictPinning);
+
+    const headerB64 = Buffer.from(JSON.stringify({ alg, typ: 'JWT' })).toString('base64url');
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ sub: 'operator_4021', role, iat: Math.floor(Date.now() / 1000) })
+    ).toString('base64url');
+
+    const demoHmacSecret = 'redline_ephemeral_lab_public_key_pem_string';
+    let token = `${headerB64}.${payloadB64}.`;
+    if (alg.toUpperCase() === 'HS256') {
+      const sig = crypto
+        .createHmac('sha256', demoHmacSecret)
+        .update(`${headerB64}.${payloadB64}`)
+        .digest('base64url');
+      token = `${headerB64}.${payloadB64}.${sig}`;
+    }
+
+    if (strictPinning) {
+      res.json({
+        forgedToken: token,
+        accepted: false,
+        status: 403,
+        verdict: `BLOCKED: Server strictly pinned alg=RS256/EdDSA; rejected header alg="${alg}".`,
+      });
+      return;
+    }
+
+    const exploited =
+      (alg.toLowerCase() === 'none' || alg.toUpperCase() === 'HS256') &&
+      role.toLowerCase() === 'admin';
+    res.json({
+      forgedToken: token,
+      accepted: exploited,
+      status: exploited ? 200 : 401,
+      verdict: exploited
+        ? `EXPLOITED (JWT_${alg.toUpperCase()}): Granted superadmin access via forged token! Flag: RLA{jwt_live_crypto_forge_verified}`
+        : 'REJECTED: Token claims remained non-privileged.',
+    });
+  });
+
+  // Real AES-256-GCM Authenticated Encryption & Tamper Lab
+  app.post('/api/labs/aead-oracle', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const plaintext = typeof body.plaintext === 'string' ? body.plaintext.slice(0, 512) : 'role=operator&tier=1';
+    const tamperCiphertext = Boolean(body.tamperCiphertext);
+
+    const key = crypto.randomBytes(32);
+    const iv = crypto.randomBytes(12); // 96-bit unique GCM nonce
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+
+    const corrupted = Buffer.from(ct);
+    if (tamperCiphertext && corrupted.length > 0) {
+      corrupted[0] ^= 0xff;
+    }
+
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    try {
+      const out = Buffer.concat([decipher.update(corrupted), decipher.final()]).toString('utf8');
+      res.json({
+        integrityValid: true,
+        ivHex: iv.toString('hex'),
+        tagHex: tag.toString('hex'),
+        ciphertextHex: corrupted.toString('hex'),
+        decrypted: out,
+        message: 'AEAD AES-256-GCM 128-bit GHASH tag verified cleanly.',
+      });
+    } catch {
+      res.json({
+        integrityValid: false,
+        ivHex: iv.toString('hex'),
+        tagHex: tag.toString('hex'),
+        ciphertextHex: corrupted.toString('hex'),
+        decrypted: null,
+        message: 'TAMPER DETECTED: Unsupported state or unable to authenticate data (GHASH mismatch rejected forged ciphertext).',
+      });
+    }
+  });
+
+  // Simulated In-Memory SQL Query AST vs Prepared Statement Evaluator
+  app.post('/api/labs/sqli-sim', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const username = typeof body.username === 'string' ? body.username.slice(0, 200) : '';
+    const parameterized = Boolean(body.parameterized);
+
+    const users = [
+      { id: 1, username: 'admin', role: 'superadmin', secretFlag: 'RLA{sqli_ast_union_dump_verified}' },
+      { id: 2, username: 'operator', role: 'analyst', secretFlag: null },
+    ];
+
+    if (parameterized) {
+      const exact = users.filter((u) => u.username === username);
+      res.json({
+        exploited: false,
+        query: 'SELECT id, username, role FROM users WHERE username = $1',
+        boundParams: [username],
+        rows: exact.map(({ id, username: u, role }) => ({ id, username: u, role })),
+        message: 'SAFE: Metacharacters bound safely as literal parameter string $1.',
+      });
+      return;
+    }
+
+    const rawSql = `SELECT id, username, role FROM users WHERE username = '${username}' AND active = 1;`;
+    const lower = username.toLowerCase();
+    if (lower.includes('union') && lower.includes('select')) {
+      res.json({
+        exploited: true,
+        query: rawSql,
+        rows: users,
+        message: 'EXPLOITED: UNION SELECT dumped privileged table rows & secret flag!',
+      });
+      return;
+    }
+    if (/'\s*or\s+1\s*=\s*1/i.test(username) || /'\s*or\s+'1'\s*=\s*'1/i.test(username)) {
+      res.json({
+        exploited: true,
+        query: rawSql,
+        rows: [users[0]],
+        message: 'EXPLOITED: SQL tautology authenticated as admin!',
+      });
+      return;
+    }
+
+    const matched = users.filter((u) => u.username === username);
+    res.json({
+      exploited: false,
+      query: rawSql,
+      rows: matched.map(({ id, username: u, role }) => ({ id, username: u, role })),
+      message: matched.length > 0 ? 'Normal user query executed.' : '0 rows returned.',
+    });
+  });
+
+  // =========================================================================
+  // AUTHORIZED REAL DEVICE & PHONE HARDWARE BRIDGE (QR + Token Signaling)
+  // =========================================================================
+  app.post('/api/device-bridge/session', (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(`bridge-new-${clientIp}`, 30)) {
+      res.status(429).json({ error: 'Rate limit exceeded. Wait before creating another pairing session.' });
+      return;
+    }
+    const pairId = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const secretToken = crypto.randomBytes(16).toString('hex');
+    const now = Date.now();
+
+    if (deviceBridgeSessions.size > 200) {
+      const cutoff = now - 1000 * 60 * 60 * 2;
+      for (const [k, s] of deviceBridgeSessions.entries()) {
+        if (s.lastActiveMs < cutoff) deviceBridgeSessions.delete(k);
+      }
+    }
+
+    deviceBridgeSessions.set(pairId, {
+      pairId,
+      tokenHash: hashBridgeToken(secretToken),
+      createdAtMs: now,
+      lastActiveMs: now,
+      devices: {},
+      commands: [],
+    });
+
+    res.json({ pairId, secretToken, createdAt: new Date(now).toISOString() });
+  });
+
+  app.get('/api/device-bridge/status', (req, res) => {
+    const pairId = typeof req.query.pairId === 'string' ? req.query.pairId.trim().toUpperCase().slice(0, 12) : '';
+    const token = typeof req.query.token === 'string' ? req.query.token.trim().slice(0, 64) : '';
+    const session = deviceBridgeSessions.get(pairId);
+    if (!session || !verifyBridgeToken(session, token)) {
+      res.status(401).json({ error: 'Invalid or expired device pairing session.' });
+      return;
+    }
+    session.lastActiveMs = Date.now();
+    res.json({
+      pairId: session.pairId,
+      devices: Object.values(session.devices).sort((a, b) => b.lastSeenMs - a.lastSeenMs),
+      commands: session.commands.slice(-25),
+    });
+  });
+
+  app.post('/api/device-bridge/telemetry', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const pairId = typeof body.pairId === 'string' ? body.pairId.trim().toUpperCase().slice(0, 12) : '';
+    const token = typeof body.token === 'string' ? body.token.trim().slice(0, 64) : '';
+    const session = deviceBridgeSessions.get(pairId);
+    if (!session || !verifyBridgeToken(session, token)) {
+      res.status(401).json({ error: 'Unauthorized device telemetry token.' });
+      return;
+    }
+
+    const deviceId =
+      typeof body.deviceId === 'string'
+        ? body.deviceId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+        : '';
+    if (!deviceId) {
+      res.status(400).json({ error: 'Missing valid deviceId.' });
+      return;
+    }
+
+    const rawKind = typeof body.deviceKind === 'string' ? body.deviceKind : 'computer';
+    const deviceKind: PairedDeviceRecord['deviceKind'] =
+      rawKind === 'phone' || rawKind === 'agent' || rawKind === 'hardware' ? rawKind : 'computer';
+
+    const localIps = Array.isArray(body.localIps)
+      ? body.localIps.filter((x): x is string => typeof x === 'string').slice(0, 8)
+      : [];
+
+    const hardwareSummary =
+      body.hardwareSummary && typeof body.hardwareSummary === 'object' && !Array.isArray(body.hardwareSummary)
+        ? (body.hardwareSummary as Record<string, unknown>)
+        : {};
+
+    const now = Date.now();
+    session.lastActiveMs = now;
+    session.devices[deviceId] = {
+      deviceId,
+      deviceName: typeof body.deviceName === 'string' ? body.deviceName.slice(0, 80) : deviceId,
+      deviceKind,
+      platform: typeof body.platform === 'string' ? body.platform.slice(0, 80) : 'Unknown OS',
+      localIps,
+      hardwareSummary,
+      lastSeenMs: now,
+    };
+
+    const pendingCommands = session.commands.filter(
+      (c) => c.targetDeviceId === deviceId && c.status === 'pending'
+    );
+    res.json({ ok: true, pendingCommands });
+  });
+
+  app.post('/api/device-bridge/command', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const pairId = typeof body.pairId === 'string' ? body.pairId.trim().toUpperCase().slice(0, 12) : '';
+    const token = typeof body.token === 'string' ? body.token.trim().slice(0, 64) : '';
+    const session = deviceBridgeSessions.get(pairId);
+    if (!session || !verifyBridgeToken(session, token)) {
+      res.status(401).json({ error: 'Unauthorized device command token.' });
+      return;
+    }
+
+    const targetDeviceId = typeof body.targetDeviceId === 'string' ? body.targetDeviceId.slice(0, 48) : '';
+    const actionRaw = typeof body.action === 'string' ? body.action : '';
+    const allowedActions: BridgeCommandRecord['action'][] = [
+      'ping-latency',
+      'sensor-snapshot',
+      'identify-flash',
+      'crypto-benchmark',
+      'port-summary',
+    ];
+    if (!allowedActions.includes(actionRaw as BridgeCommandRecord['action'])) {
+      res.status(400).json({ error: 'Unsupported diagnostic command.' });
+      return;
+    }
+
+    const cmd: BridgeCommandRecord = {
+      id: `cmd_${crypto.randomBytes(4).toString('hex')}`,
+      targetDeviceId,
+      action: actionRaw as BridgeCommandRecord['action'],
+      issuedAtMs: Date.now(),
+      status: 'pending',
+    };
+    session.commands.push(cmd);
+    if (session.commands.length > 50) session.commands = session.commands.slice(-50);
+    session.lastActiveMs = Date.now();
+    res.json({ ok: true, command: cmd });
+  });
+
+  app.post('/api/device-bridge/ack', (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const pairId = typeof body.pairId === 'string' ? body.pairId.trim().toUpperCase().slice(0, 12) : '';
+    const token = typeof body.token === 'string' ? body.token.trim().slice(0, 64) : '';
+    const session = deviceBridgeSessions.get(pairId);
+    if (!session || !verifyBridgeToken(session, token)) {
+      res.status(401).json({ error: 'Unauthorized device ack token.' });
+      return;
+    }
+
+    const commandId = typeof body.commandId === 'string' ? body.commandId.slice(0, 32) : '';
+    const resultText = typeof body.result === 'string' ? body.result.slice(0, 2000) : '';
+    const target = session.commands.find((c) => c.id === commandId);
+    if (!target) {
+      res.status(404).json({ error: 'Command not found.' });
+      return;
+    }
+    target.status = 'completed';
+    target.result = resultText;
+    session.lastActiveMs = Date.now();
+    res.json({ ok: true, command: target });
+  });
+
+  // =========================================================================
+  // SSRF-GUARDED REAL TLS / DNS / HTTP HEADER POSTURE INSPECTOR
+  // =========================================================================
+  app.post('/api/network/inspect-host', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(`inspect-${clientIp}`, 20)) {
+      res.status(429).json({ error: 'Inspection rate limit reached. Wait a moment before auditing another host.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const rawTarget = typeof body.target === 'string' ? body.target.slice(0, 255) : '';
+    const validation = validateInspectHostInput(rawTarget);
+    if (!validation.valid || !validation.hostname) {
+      res.status(400).json({ error: validation.reason || 'Invalid target.' });
+      return;
+    }
+
+    const hostname = validation.hostname;
+    const port = validation.port || 443;
+
+    try {
+      const addresses = await dns.lookup(hostname, { all: true });
+      if (!addresses.length) {
+        res.status(400).json({ error: 'DNS resolution returned zero addresses.' });
+        return;
+      }
+
+      for (const addr of addresses) {
+        if (isRestrictedIpAddress(addr.address)) {
+          res.status(403).json({
+            error: `Blocked by SSRF guard: ${hostname} resolved to restricted/internal IP ${addr.address}. Use the QR Device Bridge for local LAN machines.`,
+          });
+          return;
+        }
+      }
+
+      const primaryIp = addresses[0].address;
+
+      // Connect directly to verified resolved IP (prevents DNS rebinding)
+      const tlsInfo = await new Promise<{
+        protocol: string | null;
+        cipherName: string | null;
+        certSubject: string;
+        certIssuer: string;
+        validFrom: string;
+        validTo: string;
+        daysRemaining: number | null;
+        authorized: boolean;
+        sanCount: number;
+      }>((resolve) => {
+        const socket = tls.connect(
+          {
+            host: primaryIp,
+            port,
+            servername: hostname,
+            rejectUnauthorized: false,
+            timeout: 4500,
+          },
+          () => {
+            const cipher = socket.getCipher();
+            const cert = socket.getPeerCertificate();
+            const validTo = cert?.valid_to || '';
+            const validToMs = validTo ? Date.parse(validTo) : NaN;
+            const daysRemaining = Number.isNaN(validToMs)
+              ? null
+              : Math.floor((validToMs - Date.now()) / (1000 * 60 * 60 * 24));
+            const sanRaw = typeof cert?.subjectaltname === 'string' ? cert.subjectaltname : '';
+            const rawSubjectCn = cert?.subject?.CN;
+            const rawIssuerO = cert?.issuer?.O;
+            const rawIssuerCn = cert?.issuer?.CN;
+            const certSubject = Array.isArray(rawSubjectCn) ? rawSubjectCn[0] : rawSubjectCn;
+            const issuerVal = rawIssuerO || rawIssuerCn;
+            const certIssuer = Array.isArray(issuerVal) ? issuerVal[0] : issuerVal;
+            resolve({
+              protocol: socket.getProtocol() || null,
+              cipherName: cipher?.name || null,
+              certSubject: certSubject || hostname,
+              certIssuer: certIssuer || 'Unknown CA',
+              validFrom: cert?.valid_from || '',
+              validTo,
+              daysRemaining,
+              authorized: socket.authorized,
+              sanCount: sanRaw ? sanRaw.split(',').length : 0,
+            });
+            socket.end();
+          }
+        );
+        socket.on('timeout', () => {
+          socket.destroy();
+          resolve({
+            protocol: null,
+            cipherName: null,
+            certSubject: hostname,
+            certIssuer: 'Timeout',
+            validFrom: '',
+            validTo: '',
+            daysRemaining: null,
+            authorized: false,
+            sanCount: 0,
+          });
+        });
+        socket.on('error', () => {
+          resolve({
+            protocol: null,
+            cipherName: null,
+            certSubject: hostname,
+            certIssuer: 'TLS Handshake Unreachable',
+            validFrom: '',
+            validTo: '',
+            daysRemaining: null,
+            authorized: false,
+            sanCount: 0,
+          });
+        });
+      });
+
+      // DNS SPF & DMARC checks
+      let hasSpf = false;
+      let hasDmarc = false;
+      try {
+        const txtRecords = await dns.resolveTxt(hostname);
+        hasSpf = txtRecords.some((chunks) => chunks.join('').toLowerCase().includes('v=spf1'));
+      } catch {
+        hasSpf = false;
+      }
+      try {
+        const dmarcRecords = await dns.resolveTxt(`_dmarc.${hostname}`);
+        hasDmarc = dmarcRecords.some((chunks) => chunks.join('').toLowerCase().includes('v=dmarc1'));
+      } catch {
+        hasDmarc = false;
+      }
+
+      // Safe HTTPS response header inspection (manual redirects, no SSRF redirect follow)
+      const headerSnapshot = {
+        strictTransportSecurity: null as string | null,
+        contentSecurityPolicy: null as string | null,
+        xContentTypeOptions: null as string | null,
+        xFrameOptions: null as string | null,
+        referrerPolicy: null as string | null,
+        permissionsPolicy: null as string | null,
+        serverHeader: null as string | null,
+      };
+      let httpStatus: number | null = null;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 4500);
+      try {
+        const headResp = await fetch(`https://${hostname}${port === 443 ? '' : `:${port}`}/`, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: ac.signal,
+        });
+        httpStatus = headResp.status;
+        headerSnapshot.strictTransportSecurity = headResp.headers.get('strict-transport-security');
+        headerSnapshot.contentSecurityPolicy = headResp.headers.get('content-security-policy');
+        headerSnapshot.xContentTypeOptions = headResp.headers.get('x-content-type-options');
+        headerSnapshot.xFrameOptions = headResp.headers.get('x-frame-options');
+        headerSnapshot.referrerPolicy = headResp.headers.get('referrer-policy');
+        headerSnapshot.permissionsPolicy = headResp.headers.get('permissions-policy');
+        headerSnapshot.serverHeader = headResp.headers.get('server');
+      } catch {
+        httpStatus = null;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const posture = computeHostPostureScore({
+        tlsProtocol: tlsInfo.protocol,
+        certDaysRemaining: tlsInfo.daysRemaining,
+        certAuthorized: tlsInfo.authorized,
+        headers: headerSnapshot,
+        hasDmarc,
+        hasSpf,
+      });
+
+      res.json({
+        hostname,
+        port,
+        resolvedIps: addresses.map((a) => `${a.address} (IPv${a.family})`),
+        httpStatus,
+        tls: tlsInfo,
+        dns: { hasSpf, hasDmarc },
+        headers: headerSnapshot,
+        posture,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to inspect public host posture.',
+      });
+    }
+  });
+
+  // =========================================================================
+  // REAL GLOBAL OSV.DEV CVE & ADVISORY LOOKUP PROXY
+  // =========================================================================
+  app.post('/api/intel/cve-lookup', async (req, res) => {
+    const clientIp = req.ip || 'local';
+    if (!checkRateLimit(`osv-${clientIp}`, 30)) {
+      res.status(429).json({ error: 'CVE lookup rate limit exceeded. Wait a few seconds.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const mode = body.mode === 'vuln-id' ? 'vuln-id' : 'package';
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 6000);
+
+    try {
+      if (mode === 'vuln-id') {
+        const vulnId = typeof body.vulnId === 'string' ? body.vulnId.trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 48) : '';
+        if (!vulnId) {
+          res.status(400).json({ error: 'Enter a valid CVE or GHSA identifier (e.g., CVE-2024-3094).' });
+          return;
+        }
+        const resp = await fetch(`https://api.osv.dev/v1/vulns/${encodeURIComponent(vulnId)}`, {
+          signal: ac.signal,
+        });
+        if (!resp.ok) {
+          res.status(resp.status).json({ error: `OSV database returned HTTP ${resp.status} for ${vulnId}.` });
+          return;
+        }
+        const vuln = (await resp.json()) as Record<string, unknown>;
+        res.json({ mode: 'vuln-id', vulns: [vuln] });
+        return;
+      }
+
+      const allowedEcosystems = ['PyPI', 'npm', 'crates.io', 'Go', 'Maven', 'NuGet', 'Linux'];
+      const ecosystem = allowedEcosystems.includes(String(body.ecosystem))
+        ? String(body.ecosystem)
+        : 'PyPI';
+      const packageName =
+        typeof body.packageName === 'string'
+          ? body.packageName.trim().slice(0, 96)
+          : '';
+      const version = typeof body.version === 'string' ? body.version.trim().slice(0, 48) : '';
+
+      if (!packageName) {
+        res.status(400).json({ error: 'Enter a package name (e.g., torch, transformers, express, openssl).' });
+        return;
+      }
+
+      const osvPayload: Record<string, unknown> = {
+        package: { name: packageName, ecosystem },
+      };
+      if (version) osvPayload.version = version;
+
+      const resp = await fetch('https://api.osv.dev/v1/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(osvPayload),
+        signal: ac.signal,
+      });
+
+      if (!resp.ok) {
+        res.status(resp.status).json({ error: `OSV package query returned HTTP ${resp.status}.` });
+        return;
+      }
+
+      const data = (await resp.json()) as { vulns?: Record<string, unknown>[] };
+      const vulns = Array.isArray(data.vulns) ? data.vulns.slice(0, 20) : [];
+      res.json({
+        mode: 'package',
+        ecosystem,
+        packageName,
+        totalFound: Array.isArray(data.vulns) ? data.vulns.length : 0,
+        vulns,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `OSV global advisory query unavailable: ${err.message}`
+            : 'OSV global advisory query failed.',
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  const distDir = path.resolve(ROOT_DIR, 'dist');
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Redline Academy server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();

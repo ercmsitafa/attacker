@@ -1,0 +1,6 @@
+{
+  "name": "Redline Academy",
+  "description": "Comprehensive cybersecurity engineering and offensive/defensive training platform with real-world packet forensics, web exploitation, SIEM threat hunting, cryptography, Kubernetes hardening, and binary analysis labs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
